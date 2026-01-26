@@ -7,6 +7,7 @@ from locales import STRINGS, COPYRIGHT_TEXT
 from pdf_manager import PDFManager
 from canvas import EditorScene, EditorView
 from properties_panel import PropertiesPanel
+from items import EditableTextItem
 from styles import PREMIUM_LIGHT_THEME
 from commands import PropertyChangeCommand
 import os
@@ -87,29 +88,44 @@ class MainWindow(QMainWindow):
         self.statusBar().addPermanentWidget(copyright_label)
 
     def on_selection_changed(self):
-        # Get properties of first selected item
-        items = self.scene.selectedItems()
-        if items:
-            item = items[0]
-            props = self.scene.get_item_properties(item)
-            if props:
-                self.properties_panel.set_properties(props)
-        else:
-            # Load Default properties
-            defaults = self.scene.get_defaults()
-            self.properties_panel.set_properties(defaults)
-            self.properties_panel.clear_properties() # This hides Geometry but keeps enabled
+        try:
+            # Get properties of first selected item
+            items = self.scene.selectedItems()
+            if items:
+                # Filter out deleted items correctly
+                valid_items = [i for i in items if i is not None]
+                if not valid_items:
+                    self.properties_panel.set_properties(self.scene.get_defaults())
+                    self.properties_panel.clear_properties()
+                    return
+
+                item = valid_items[0]
+                props = self.scene.get_item_properties(item)
+                if props:
+                    self.properties_panel.set_properties(props)
+            else:
+                # Load Default properties
+                defaults = self.scene.get_defaults()
+                self.properties_panel.set_properties(defaults)
+                self.properties_panel.clear_properties() # This hides Geometry but keeps enabled
+        except RuntimeError:
+            # Catch C++ object deleted errors
+            self.properties_panel.clear_properties()
 
     def on_property_changed(self, props):
-        items = self.scene.selectedItems()
-        if items:
-            for item in items:
-                old_props = self.scene.get_item_properties(item)
-                cmd = PropertyChangeCommand(self.scene, item, old_props, props)
-                self.undo_stack.push(cmd)
-        else:
-            # Update Defaults
-            self.scene.update_defaults(props)
+        try:
+            items = self.scene.selectedItems()
+            if items:
+                for item in items:
+                    if item is None: continue
+                    old_props = self.scene.get_item_properties(item)
+                    cmd = PropertyChangeCommand(self.scene, item, old_props, props)
+                    self.undo_stack.push(cmd)
+            else:
+                # Update Defaults
+                self.scene.update_defaults(props)
+        except RuntimeError:
+            pass
 
     def open_pdf(self):
         path, _ = QFileDialog.getOpenFileName(self, STRINGS["open_file"], "", "PDF Files (*.pdf)")
@@ -139,10 +155,12 @@ class MainWindow(QMainWindow):
         self.page_annotations[self.current_page] = self.scene.get_annotations()
 
     def on_thumbnail_clicked(self, item):
+        page_num = item.data(Qt.ItemDataRole.UserRole)
+        if page_num == self.current_page:
+            return
+            
         # Save before switching
         self.save_current_annotations()
-        
-        page_num = item.data(Qt.ItemDataRole.UserRole)
         self.load_page(page_num)
 
     def load_page(self, page_num):
@@ -175,8 +193,8 @@ class MainWindow(QMainWindow):
     def create_toolbar(self):
         toolbar = QToolBar("Main Toolbar")
         toolbar.setMovable(False)
-        toolbar.setIconSize(QSize(24, 24)) # Integrated icon size
-        toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+        toolbar.setIconSize(QSize(18, 18)) # Smaller icon size
+        toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly) # More compact
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, toolbar)
         
         # Helper to add actions
@@ -223,6 +241,21 @@ class MainWindow(QMainWindow):
         toolbar.addAction(redo_action)
         
         toolbar.addSeparator()
+
+        # Copy/Paste Actions
+        copy_icon = qta.icon('fa5s.copy', color=color_normal)
+        self.action_copy = QAction(copy_icon, STRINGS["copy"], self)
+        self.action_copy.setShortcut("Ctrl+C")
+        self.action_copy.triggered.connect(self.scene.copy_selected_items)
+        toolbar.addAction(self.action_copy)
+
+        paste_icon = qta.icon('fa5s.paste', color=color_normal)
+        self.action_paste = QAction(paste_icon, STRINGS["paste"], self)
+        self.action_paste.setShortcut("Ctrl+V")
+        self.action_paste.triggered.connect(self.scene.paste_items)
+        toolbar.addAction(self.action_paste)
+        
+        toolbar.addSeparator()
         
         # Tools
         self.tool_actions = []
@@ -260,6 +293,13 @@ class MainWindow(QMainWindow):
         self.action_delete.setShortcut("Delete")
         self.action_delete.triggered.connect(self.scene.delete_selected_items)
         toolbar.addAction(self.action_delete)
+
+        toolbar.addSeparator()
+        
+        # Transformations
+        self.action_rotate_btn = add_btn(STRINGS["rotate"], qta.icon('fa5s.redo', color=color_normal), self.rotate_90, False, "Rotate 90° CW")
+        self.action_flip_h = add_btn(STRINGS["flip_h"], qta.icon('fa5s.arrows-alt-h', color=color_normal), self.flip_h, False, STRINGS["flip_h"])
+        self.action_flip_v = add_btn(STRINGS["flip_v"], qta.icon('fa5s.arrows-alt-v', color=color_normal), self.flip_v, False, STRINGS["flip_v"])
         
         # Set default
         self.action_select.setChecked(True) 
@@ -275,7 +315,21 @@ class MainWindow(QMainWindow):
         empty.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         toolbar.addWidget(empty)
 
+    def rotate_90(self):
+        self.scene.rotate_selected_items(90)
+
+    def flip_h(self):
+        self.scene.flip_selected_items('H')
+
+    def flip_v(self):
+        self.scene.flip_selected_items('V')
+
     def set_tool(self, tool_name):
+        # Reset text interaction for all items
+        for item in self.scene.items():
+            if isinstance(item, EditableTextItem):
+                item.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+        
         self.scene.set_tool(tool_name)
         
         # Cursor & Status Feedback

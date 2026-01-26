@@ -35,5 +35,12 @@ STRINGS = {
     "undo_delete": "刪除標註",
     "undo_move": "移動標註", 
     "undo_prop": "修改屬性",
-    "delete": "刪除"
+    "delete": "刪除",
+    "copy": "複製",
+    "paste": "貼上",
+    "rotate": "旋轉",
+    "flip_h": "水平翻轉",
+    "flip_v": "垂直翻轉",
+    "undo_rotate": "旋轉標註",
+    "undo_flip": "翻轉標註"
 }

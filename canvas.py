@@ -1,8 +1,9 @@
 from PyQt6.QtWidgets import QGraphicsView, QGraphicsScene, QGraphicsPixmapItem, QGraphicsPathItem, QGraphicsRectItem, QGraphicsEllipseItem, QGraphicsTextItem, QGraphicsItem
 from PyQt6.QtCore import Qt, pyqtSignal, QPointF, QRectF
-from PyQt6.QtGui import QPainter, QPixmap, QPen, QColor, QPainterPath, QFont, QBrush
-from commands import AddAnnotationCommand, DeleteAnnotationCommand, MoveAnnotationCommand, ResizeAnnotationCommand
-from items import EditableRectItem, EditableEllipseItem
+from PyQt6.QtGui import QPainter, QPixmap, QPen, QColor, QPainterPath, QFont, QBrush, QTransform
+import math
+from commands import AddAnnotationCommand, DeleteAnnotationCommand, MoveAnnotationCommand, ResizeAnnotationCommand, RotateCommand, FlipCommand
+from items import EditableRectItem, EditableEllipseItem, EditableTextItem, EditablePathItem
 
 class EditorScene(QGraphicsScene):
     itemMoved = pyqtSignal() # Signal to update UI
@@ -16,21 +17,16 @@ class EditorScene(QGraphicsScene):
         self.current_width = 2
         self.current_font = QFont("Arial", 12) 
         
+        self.clipboard = []
+        self.paste_offset = 20
+        
         self.drawing_path = None
         self.drawing_item = None
-        
         self.moving_item_start_pos = None
         
         # CRITICAL: Disable BSP Tree Index to prevent crashes with dynamic item changes
         self.setItemIndexMethod(QGraphicsScene.ItemIndexMethod.NoIndex)
-        
-        # Interaction state for resizing (handled by scene for now or items?)
-        # With Editable Items, we can let items handle some logic, but Scene interaction is often easier for coordination.
-        # But wait, we moved handle logic to items. 
-        # So we should delegate press events to items if they hit a handle?
-        # QGraphicsScene sends events to items automatically!
-        # If EditableItem returns True for mousePress, scene doesn't get it?
-        pass
+
 
     def set_tool(self, tool_name):
         self.current_tool = tool_name
@@ -52,6 +48,7 @@ class EditorScene(QGraphicsScene):
 
     def mousePressEvent(self, event):
         scene_pos = event.scenePos()
+        self.mouse_press_pos = scene_pos # Save for move threshold
         
         # If we are in Select mode, let standard event propagation work first?
         # If user clicks a Handle on an EditableItem, the Item should consume the event?
@@ -65,17 +62,47 @@ class EditorScene(QGraphicsScene):
         
         if self.current_tool == "select":
             # Check for handles on selected items
-            for item in self.selectedItems():
-                if isinstance(item, (EditableRectItem, EditableEllipseItem)):
-                    handle = item.get_handle_at(item.mapFromScene(scene_pos))
-                    if handle:
-                        self.resizing_target = (item, handle)
-                        self.resize_start_rect = item.rect() # QRectF in local coords
-                        self.resize_start_pos = scene_pos
-                        event.accept()
-                        return
+            try:
+                for item in self.selectedItems():
+                    if item is None: continue
+                    if isinstance(item, (EditableRectItem, EditableEllipseItem, EditableTextItem, EditablePathItem)):
+                        try:
+                            handle = item.get_handle_at(item.mapFromScene(scene_pos))
+                        except RuntimeError:
+                             continue
+                             
+                        if handle:
+                            if handle == item.Rotate:
+                                self.rotating_target = (item, item.rotation())
+                                self.rotate_start_pos = scene_pos
+                                # Calculate initial angle from center to mouse
+                                try:
+                                    center = item.sceneBoundingRect().center()
+                                except RuntimeError:
+                                    continue
+                                vec = scene_pos - center
+                                import math
+                                self.rotate_start_angle = math.degrees(math.atan2(vec.y(), vec.x()))
+                            else:
+                                self.resizing_target = (item, handle)
+                                try:
+                                    self.resize_start_rect = item.rect() if hasattr(item, 'rect') else item.get_local_rect()
+                                    self.resize_start_scale = item.scale()
+                                    self.resize_start_transform = item.transform()
+                                except (AttributeError, RuntimeError):
+                                    continue
+                                self.resize_start_pos = scene_pos
+                                self.resize_start_pos_item = item.pos() # Parent position
+                                
+                            event.accept()
+                            return
+            except RuntimeError:
+                pass
 
-            item = self.itemAt(scene_pos, QGraphicsView(self.views()[0]).transform())
+            # Get item under mouse, using transform to account for zoom
+            view = self.views()[0] if self.views() else None
+            transform = view.viewportTransform() if view else QTransform()
+            item = self.itemAt(scene_pos, transform)
             if item and item != self.page_item:
                 self.moving_item_start_pos = (item, item.pos())
                 super().mousePressEvent(event)
@@ -96,7 +123,9 @@ class EditorScene(QGraphicsScene):
                 color.setAlpha(100)
                 pen.setColor(color)
             
-            self.drawing_item = self.addPath(self.drawing_path, pen)
+            self.drawing_item = EditablePathItem(self.drawing_path)
+            self.drawing_item.setPen(pen)
+            self.addItem(self.drawing_item)
             
         elif self.current_tool in ["rect", "circle"]:
             self.start_point = scene_pos
@@ -110,18 +139,27 @@ class EditorScene(QGraphicsScene):
             self.addItem(self.drawing_item)
 
         elif self.current_tool == "text":
-            text_item = self.addText("Text")
+            text_item = EditableTextItem("Text")
+            self.addItem(text_item)
             text_item.setPos(scene_pos)
             text_item.setDefaultTextColor(self.current_color)
             text_item.setFont(self.current_font)
-            text_item.setFlag(QGraphicsPathItem.GraphicsItemFlag.ItemIsSelectable, True)
-            text_item.setFlag(QGraphicsPathItem.GraphicsItemFlag.ItemIsMovable, True)
-            text_item.setTextInteractionFlags(Qt.TextInteractionFlag.TextEditorInteraction)
-            text_item.setFocus()
             
             if self.undo_stack:
                 self.undo_stack.push(AddAnnotationCommand(self, text_item))
             self.set_tool("select")
+            text_item.setSelected(True)
+
+    def mouseDoubleClickEvent(self, event):
+        scene_pos = event.scenePos()
+        # Find item under mouse correctly
+        item = self.itemAt(scene_pos, self.views()[0].viewportTransform()) if self.views() else None
+        
+        # Check if we clicked the text item or its child
+        if isinstance(item, EditableTextItem):
+            item.setTextInteractionFlags(Qt.TextInteractionFlag.TextEditorInteraction)
+            item.setFocus()
+        super().mouseDoubleClickEvent(event)
 
     def mouseMoveEvent(self, event):
         scene_pos = event.scenePos()
@@ -131,6 +169,21 @@ class EditorScene(QGraphicsScene):
                 item, handle = self.resizing_target
                 self._handle_resize(item, handle, scene_pos)
                 return
+            if hasattr(self, 'rotating_target') and self.rotating_target:
+                item, start_angle = self.rotating_target
+                center = item.sceneBoundingRect().center()
+                vec = scene_pos - center
+                current_angle = math.degrees(math.atan2(vec.y(), vec.x()))
+                diff = current_angle - self.rotate_start_angle
+                item.setRotation(start_angle + diff)
+                return
+                
+            # Movement Dead-zone: only move if mouse moved more than 3 pixels
+            if self.moving_item_start_pos:
+                item, start_pos = self.moving_item_start_pos
+                if (scene_pos - self.mouse_press_pos).manhattanLength() < 3:
+                     return
+
             super().mouseMoveEvent(event)
 
         elif self.current_tool in ["pen", "highlight"] and self.drawing_path:
@@ -138,25 +191,42 @@ class EditorScene(QGraphicsScene):
             self.drawing_item.setPath(self.drawing_path)
             
         elif self.current_tool in ["rect", "circle"] and self.drawing_item:
-            # Updating EditableRectItem
+            # Updating EditableRectItem / EditableEllipseItem
             current_pos = scene_pos
             x = min(self.start_point.x(), current_pos.x())
             y = min(self.start_point.y(), current_pos.y())
-            w = abs(self.start_point.x() - current_pos.x())
-            h = abs(self.start_point.y() - current_pos.y())
-            # Editable items use local rect (0,0 based usually, but here x,y based)
-            # QGraphicsRectItem constructor uses (x,y,w,h) which sets the RECT, not POS.
-            # So we update the rect.
-            self.drawing_item.setRect(x, y, w, h)
+            w = max(1, abs(self.start_point.x() - current_pos.x()))
+            h = max(1, abs(self.start_point.y() - current_pos.y()))
+            
+            # Use the new standardized coordinate system:
+            # Position at (x,y), rect at (0,0,w,h)
+            self.drawing_item.setPos(x, y)
+            self.drawing_item.setRect(0, 0, w, h)
             
     def mouseReleaseEvent(self, event):
         if self.current_tool == "select":
             if hasattr(self, 'resizing_target') and self.resizing_target:
                 item, handle = self.resizing_target
-                if item.rect() != self.resize_start_rect:
-                    if self.undo_stack:
-                        self.undo_stack.push(ResizeAnnotationCommand(self, item, self.resize_start_rect, item.rect()))
+                if self.undo_stack:
+                    new_rect = item.rect() if hasattr(item, 'rect') else item.get_local_rect()
+                    from commands import ResizeAnnotationCommand
+                    self.undo_stack.push(ResizeAnnotationCommand(
+                        self, item, 
+                        self.resize_start_rect, new_rect,
+                        self.resize_start_scale, item.scale(),
+                        self.resize_start_pos_item, item.pos(),
+                        self.resize_start_transform, item.transform()
+                    ))
                 self.resizing_target = None
+                self.itemMoved.emit()
+                return
+
+            if hasattr(self, 'rotating_target') and self.rotating_target:
+                item, start_angle = self.rotating_target
+                if item.rotation() != start_angle:
+                    if self.undo_stack:
+                        self.undo_stack.push(RotateCommand(self, item, start_angle, item.rotation()))
+                self.rotating_target = None
                 self.itemMoved.emit()
                 return
                 
@@ -169,166 +239,304 @@ class EditorScene(QGraphicsScene):
                     self.itemMoved.emit()
                 self.moving_item_start_pos = None
 
-        elif self.current_tool in ["pen", "highlight", "rect", "circle"]:
+        if self.current_tool in ["pen", "highlight", "rect", "circle"]:
             if self.drawing_item:
-                # flags already set in mixin for rect/circle
-                if not isinstance(self.drawing_item, (EditableRectItem, EditableEllipseItem)):
-                    self.drawing_item.setFlag(QGraphicsPathItem.GraphicsItemFlag.ItemIsSelectable, True)
-                    self.drawing_item.setFlag(QGraphicsPathItem.GraphicsItemFlag.ItemIsMovable, True)
-                
                 if self.undo_stack:
+                    # Remove from scene before pushing to avoid double-add crash in redo()
+                    self.removeItem(self.drawing_item)
                     self.undo_stack.push(AddAnnotationCommand(self, self.drawing_item))
                 
             self.drawing_path = None
             self.drawing_item = None
 
     def delete_selected_items(self):
-        items = self.selectedItems()
-        if items:
-            # Filter matches to exclude page_item just in case
-            to_delete = [i for i in items if i != self.page_item]
-            if to_delete:
-                if self.undo_stack:
-                    self.undo_stack.push(DeleteAnnotationCommand(self, to_delete))
-                else:
-                    for item in to_delete:
-                        self.removeItem(item)
-                self.clearSelection()
-                self.itemMoved.emit()
+        try:
+            items = self.selectedItems()
+            if items:
+                # Filter matches to exclude page_item just in case
+                to_delete = [i for i in items if i is not None and i != self.page_item]
+                if to_delete:
+                    if self.undo_stack:
+                        self.undo_stack.push(DeleteAnnotationCommand(self, to_delete))
+                    else:
+                        for item in to_delete:
+                            try:
+                                self.removeItem(item)
+                            except RuntimeError:
+                                continue
+                    self.clearSelection()
+                    self.itemMoved.emit()
+        except RuntimeError:
+            pass
 
     def _handle_resize(self, item, handle, scene_pos):
-        # Calculate new rect based on handle
-        # scene_pos is current mouse
-        # Start mouse was self.resize_start_pos (Scene)
-        # Start rect was self.resize_start_rect (Local)
+        # We use the start state captured in mousePressEvent to avoid feedback loops
+        start_rect = self.resize_start_rect
+        start_pos_item = self.resize_start_pos_item
         
-        delta = scene_pos - self.resize_start_pos
-        dx = delta.x()
-        dy = delta.y()
+        # Calculate delta from the movement start point in a STABLE coordinate system.
+        # We use the parent item's space (or scene if no parent), which does not 
+        # change its scale/position as we resize the item itself.
+        parent = item.parentItem()
+        if parent:
+            p_current = parent.mapFromScene(scene_pos)
+            p_start = parent.mapFromScene(self.resize_start_pos)
+        else:
+            p_current = scene_pos
+            p_start = self.resize_start_pos
         
-        l = self.resize_start_rect.left()
-        t = self.resize_start_rect.top()
-        r = self.resize_start_rect.right()
-        b = self.resize_start_rect.bottom()
+        dp = p_current - p_start
         
-        # This logic assumes the item is NOT Rotated/Scaled (Transform is Identity).
-        # Delta Scene == Delta Local.
+        # Local rect adjustment based on start_rect
+        l, t, r, b = start_rect.left(), start_rect.top(), start_rect.right(), start_rect.bottom()
         
-        if handle & Qt.AlignmentFlag.AlignLeft: l += dx
-        if handle & Qt.AlignmentFlag.AlignRight: r += dx
-        if handle & Qt.AlignmentFlag.AlignTop: t += dy
-        if handle & Qt.AlignmentFlag.AlignBottom: b += dy
-        
-        # Normalize
-        if r < l: r, l = l, r
-        if b < t: b, t = t, b
-        
-        item.setRect(l, t, r-l, b-t)
-        # item.update() is automatic
+        if handle & Qt.AlignmentFlag.AlignLeft: l += dp.x()
+        if handle & Qt.AlignmentFlag.AlignRight: r += dp.x()
+        if handle & Qt.AlignmentFlag.AlignTop: t += dp.y()
+        if handle & Qt.AlignmentFlag.AlignBottom: b += dp.y()
 
-    # --- SERIALIZATION ---
+        # Enforce minimum size
+        min_dim = 5
+        if r - l < min_dim:
+            if handle & Qt.AlignmentFlag.AlignLeft: l = r - min_dim
+            else: r = l + min_dim
+        if b - t < min_dim:
+            if handle & Qt.AlignmentFlag.AlignTop: t = b - min_dim
+            else: b = t + min_dim
+
+        if isinstance(item, EditableTextItem):
+            # Proportional scale based on height
+            ratio = (b - t) / start_rect.height() if start_rect.height() > 0 else 1.0
+            item.setScale(self.resize_start_scale * ratio)
+            
+            # For text items, position is the insertion point
+            dx = l - start_rect.left()
+            dy = t - start_rect.top()
+            item.setPos(start_pos_item + QPointF(dx, dy))
+            
+        elif isinstance(item, EditablePathItem):
+            # Scale transform relative to start rect
+            sx = (r - l) / start_rect.width() if start_rect.width() > 0 else 1.0
+            sy = (b - t) / start_rect.height() if start_rect.height() > 0 else 1.0
+            item.setTransform(QTransform().scale(sx, sy))
+            
+            dx = l - start_rect.left()
+            dy = t - start_rect.top()
+            item.setPos(start_pos_item + QPointF(dx, dy))
+            
+        else:
+            # Rect/Ellipse shapes: update rect size and adjust position for top/left handles
+            new_w = r - l
+            new_h = b - t
+            item.setRect(0, 0, new_w, new_h)
+            
+            # Position offset depends on which edges moved
+            dx = l - start_rect.left()
+            dy = t - start_rect.top()
+            item.setPos(start_pos_item + QPointF(dx, dy))
+
+    def rotate_selected_items(self, angle_delta):
+        items = self.selectedItems()
+        to_rotate = [i for i in items if i != self.page_item]
+        if not to_rotate:
+            return
+            
+        for item in to_rotate:
+            old_angle = item.rotation()
+            new_angle = (old_angle + angle_delta) % 360
+            
+            # Ensure origin is center
+            if hasattr(item, 'get_local_rect'):
+                br = item.get_local_rect()
+            else:
+                br = item.boundingRect()
+            item.setTransformOriginPoint(br.center())
+            
+            if self.undo_stack:
+                self.undo_stack.push(RotateCommand(self, item, old_angle, new_angle))
+            else:
+                item.setRotation(new_angle)
+        self.itemMoved.emit()
+
+    def flip_selected_items(self, axis):
+        items = self.selectedItems()
+        to_flip = [i for i in items if i != self.page_item]
+        if not to_flip:
+            return
+            
+        if self.undo_stack:
+            self.undo_stack.push(FlipCommand(self, to_flip, axis))
+        else:
+            for item in to_flip:
+                if hasattr(item, 'get_local_rect'):
+                    br = item.get_local_rect()
+                else:
+                    br = item.boundingRect()
+                
+                center = br.center()
+                t = item.transform()
+                
+                flip_m = QTransform().translate(center.x(), center.y())
+                if axis == 'H':
+                    flip_m = flip_m.scale(-1, 1)
+                else:
+                    flip_m = flip_m.scale(1, -1)
+                flip_m = flip_m.translate(-center.x(), -center.y())
+                
+                item.setTransform(t * flip_m)
+        self.itemMoved.emit()
+
+    # --- COPY/PASTE & SERIALIZATION ---
+    def _serialize_item(self, item):
+        data = {}
+        if isinstance(item, EditablePathItem):
+            data = {
+                "type": "path",
+                "path": item.path(),
+            }
+        elif isinstance(item, QGraphicsPathItem) and not isinstance(item, (EditableRectItem, EditableEllipseItem)):
+            data = {
+                "type": "path",
+                "path": item.path(),
+            }
+        elif isinstance(item, EditableRectItem):
+            rect = item.rect()
+            data = {
+                "type": "rect",
+                "rect": (rect.x(), rect.y(), rect.width(), rect.height()),
+            }
+        elif isinstance(item, EditableEllipseItem):
+            rect = item.rect()
+            data = {
+                "type": "circle",
+                "rect": (rect.x(), rect.y(), rect.width(), rect.height()),
+            }
+        elif isinstance(item, EditableTextItem):
+            font = item.font()
+            data = {
+                "type": "text",
+                "content": item.toPlainText(),
+                "font_family": font.family(),
+                "font_size": font.pointSize(),
+                "default_color": item.defaultTextColor()
+            }
+        elif isinstance(item, QGraphicsTextItem): # Legacy support
+            font = item.font()
+            data = {
+                "type": "text",
+                "content": item.toPlainText(),
+                "font_family": font.family(),
+                "font_size": font.pointSize(),
+                "default_color": item.defaultTextColor()
+            }
+        
+        if data:
+            data.update({
+                "pos": (item.pos().x(), item.pos().y()),
+                "rotation": item.rotation(),
+                "transform": item.transform(),
+                "z": item.zValue()
+            })
+            if hasattr(item, 'pen'):
+                data["color"] = item.pen().color()
+                data["width"] = item.pen().width()
+            elif hasattr(item, 'defaultTextColor'):
+                data["color"] = item.defaultTextColor()
+
+        return data if data else None
+
+    def _deserialize_item(self, data):
+        item = None
+        if data["type"] == "path":
+            pen = QPen(data["color"], data["width"])
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            item = EditablePathItem(data["path"])
+            item.setPen(pen)
+        elif data["type"] == "rect":
+            r = data["rect"]
+            item = EditableRectItem(r[0], r[1], r[2], r[3])
+            item.setPen(QPen(data["color"], data["width"]))
+        elif data["type"] == "circle":
+            r = data["rect"]
+            item = EditableEllipseItem(r[0], r[1], r[2], r[3])
+            item.setPen(QPen(data["color"], data["width"]))
+        elif data["type"] == "text":
+            item = EditableTextItem(data["content"])
+            item.setDefaultTextColor(data.get("color", data.get("default_color", QColor(0,0,0))))
+            item.setFont(QFont(data["font_family"], data["font_size"]))
+        
+        if item:
+            item.setPos(data["pos"][0], data["pos"][1])
+            item.setRotation(data.get("rotation", 0))
+            if "transform" in data:
+                item.setTransform(data["transform"])
+            if "z" in data:
+                item.setZValue(data["z"])
+            
+            if not isinstance(item, (EditableRectItem, EditableEllipseItem, EditableTextItem, EditablePathItem)):
+                item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
+                item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, True)
+        return item
+
+    def copy_selected_items(self):
+        self.clipboard = []
+        selected = sorted(self.selectedItems(), key=lambda x: x.zValue())
+        for item in selected:
+            if item != self.page_item:
+                data = self._serialize_item(item)
+                if data:
+                    self.clipboard.append(data)
+
+    def paste_items(self):
+        if not self.clipboard:
+            return
+
+        from commands import PasteAnnotationCommand
+        new_items = []
+        self.clearSelection()
+        
+        for data in self.clipboard:
+            data_copy = data.copy()
+            data_copy["pos"] = (data["pos"][0] + self.paste_offset, data["pos"][1] + self.paste_offset)
+            
+            item = self._deserialize_item(data_copy)
+            if item:
+                new_items.append(item)
+        
+        if new_items:
+            if self.undo_stack:
+                self.undo_stack.push(PasteAnnotationCommand(self, new_items))
+            else:
+                for item in new_items:
+                    self.addItem(item)
+                    item.setSelected(True)
+            
+            for data in self.clipboard:
+                data["pos"] = (data["pos"][0] + self.paste_offset, data["pos"][1] + self.paste_offset)
+            
+            self.itemMoved.emit()
+
     def load_annotations(self, annotations):
-        # Clear existing items except page
         for item in self.items():
             if item != self.page_item:
                  self.removeItem(item)
         
         for data in annotations:
-            if data["type"] == "path":
-                pen = QPen(data["color"], data["width"])
-                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-                pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-                item = self.addPath(data["path"], pen)
-                if "pos" in data:
-                    item.setPos(data["pos"][0], data["pos"][1])
-                
-            elif data["type"] == "rect":
-                r = data["rect"] #(x,y,w,h)
-                item = EditableRectItem(r[0], r[1], r[2], r[3])
-                pen = QPen(data["color"], data["width"])
-                item.setPen(pen)
+            item = self._deserialize_item(data)
+            if item:
                 self.addItem(item)
-                if "pos" in data:
-                    item.setPos(data["pos"][0], data["pos"][1])
-                
-            elif data["type"] == "circle":
-                r = data["rect"] #(x,y,w,h)
-                item = EditableEllipseItem(r[0], r[1], r[2], r[3])
-                pen = QPen(data["color"], data["width"])
-                item.setPen(pen)
-                self.addItem(item)
-                if "pos" in data:
-                    item.setPos(data["pos"][0], data["pos"][1])
-
-            elif data["type"] == "text":
-                item = self.addText(data["content"])
-                item.setPos(data["pos"][0], data["pos"][1])
-                item.setDefaultTextColor(data["color"])
-                
-                if "font_family" in data:
-                    item.setFont(QFont(data["font_family"], data.get("font_size", 12)))
-                else:
-                    item.setScale(data.get("scale", 1.0))
-                    
-                item.setTextInteractionFlags(Qt.TextInteractionFlag.TextEditorInteraction)
-            
-            if 'item' in locals() and not isinstance(item, (EditableRectItem, EditableEllipseItem)):
-                item.setFlag(QGraphicsPathItem.GraphicsItemFlag.ItemIsSelectable, True)
-                item.setFlag(QGraphicsPathItem.GraphicsItemFlag.ItemIsMovable, True)
 
     def get_annotations(self):
         annotations = []
-        for item in self.items():
+        all_items = sorted(self.items(), key=lambda x: x.zValue())
+        for item in all_items:
             if item == self.page_item:
                 continue
-            
-            if isinstance(item, QGraphicsPathItem):
-                path = item.path()
-                data = {
-                    "type": "path",
-                    "path": path, 
-                    "pos": (item.pos().x(), item.pos().y()),
-                    "color": item.pen().color(),
-                    "width": item.pen().width()
-                }
+            data = self._serialize_item(item)
+            if data:
                 annotations.append(data)
-                
-            elif isinstance(item, QGraphicsRectItem): # Covers EditableRectItem
-                rect = item.rect()
-                data = {
-                    "type": "rect",
-                    "rect": (rect.x(), rect.y(), rect.width(), rect.height()),
-                    "pos": (item.pos().x(), item.pos().y()), 
-                    "color": item.pen().color(),
-                    "width": item.pen().width()
-                }
-                annotations.append(data)
-                
-            elif isinstance(item, QGraphicsEllipseItem): # Covers EditableEllipseItem
-                rect = item.rect()
-                data = {
-                    "type": "circle",
-                    "rect": (rect.x(), rect.y(), rect.width(), rect.height()),
-                    "pos": (item.pos().x(), item.pos().y()), 
-                    "color": item.pen().color(),
-                    "width": item.pen().width()
-                }
-                annotations.append(data)
-                
-            elif isinstance(item, QGraphicsTextItem):
-                data = {
-                    "type": "text",
-                    "content": item.toPlainText(),
-                    "pos": (item.pos().x(), item.pos().y()),
-                    "color": item.defaultTextColor(),
-                    "scale": item.scale()
-                }
-                font = item.font()
-                data["font_family"] = font.family()
-                data["font_size"] = font.pointSize()
-                annotations.append(data)
-        
-        return annotations[::-1]
+        return annotations
 
     def get_item_properties(self, item):
         props = {}
@@ -402,36 +610,44 @@ class EditorScene(QGraphicsScene):
             if "y" in props: item.setY(props["y"])
 
         elif isinstance(item, QGraphicsTextItem):
-            if "color" in props: item.setDefaultTextColor(props["color"])
-            if "width" in props: item.setScale(props["width"] / 10.0)
             if "x" in props: item.setX(props["x"])
             if "y" in props: item.setY(props["y"])
-            if "font_family" in props or "font_size" in props:
+            
+            if "width" in props: 
+                item.setScale(props["width"] / 10.0)
+            
+            # Update Font and Color - only if they actually changed to avoid extra overhead
+            font_changed = "font_family" in props or "font_size" in props
+            color_changed = "color" in props
+            
+            if font_changed or color_changed:
                 font = item.font()
                 if "font_family" in props: font.setFamily(props["font_family"])
                 if "font_size" in props: font.setPointSize(props["font_size"])
-                item.setFont(font)
+                if font_changed:
+                    item.setFont(font)
                 
-                # FORCE update on document to ensure visual change if text was edited
+                if color_changed:
+                    item.setDefaultTextColor(props["color"])
+                
+                # Update the document-wide format if needed (e.g. if text was manually edited)
                 cursor = item.textCursor()
-                cursor.select(cursor.SelectionType.Document)
-                fmt = cursor.charFormat()
-                if "font_family" in props: fmt.setFontFamily(props["font_family"])
-                if "font_size" in props: fmt.setFontPointSize(props["font_size"])
-                cursor.setCharFormat(fmt)
-                cursor.clearSelection()
-                item.setTextCursor(cursor)
-
-            if "color" in props:
-                item.setDefaultTextColor(props["color"])
-                # FORCE update color on document
-                cursor = item.textCursor()
-                cursor.select(cursor.SelectionType.Document)
-                fmt = cursor.charFormat()
-                fmt.setForeground(props["color"])
-                cursor.setCharFormat(fmt)
-                cursor.clearSelection()
-                item.setTextCursor(cursor)
+                if not cursor.isNull():
+                    cursor.select(cursor.SelectionType.Document)
+                    fmt = cursor.charFormat()
+                    modified = False
+                    if font_changed:
+                        if "font_family" in props: fmt.setFontFamily(props["font_family"])
+                        if "font_size" in props: fmt.setFontPointSize(props["font_size"])
+                        modified = True
+                    if color_changed:
+                        fmt.setForeground(props["color"])
+                        modified = True
+                    
+                    if modified:
+                        cursor.setCharFormat(fmt)
+                    cursor.clearSelection()
+                    item.setTextCursor(cursor)
 
     # Update Default Logic when no item is selected
     def update_defaults(self, props):
@@ -455,6 +671,7 @@ class EditorView(QGraphicsView):
     def __init__(self, scene, parent=None):
         super().__init__(scene, parent)
         self.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.FullViewportUpdate)
         self.setDragMode(QGraphicsView.DragMode.NoDrag)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
